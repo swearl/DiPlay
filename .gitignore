@@ -7,3 +7,6 @@ local.properties
 .kotlin/
 
 lint-*.*
+
+.android-sdk-home/
+.android-user/
