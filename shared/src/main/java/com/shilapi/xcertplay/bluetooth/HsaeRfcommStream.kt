@@ -42,6 +42,8 @@ class HsaeRfcommStream private constructor(
     private var peerEnded: Boolean = false
     private var failure: IOException? = null
     private var receivedBytes: Long = 0
+    private val a2dpDisconnectLock = Any()
+    private var a2dpDisconnectAttempted = false
 
     fun onDataReceived(data: ByteArray, length: Int) {
         val payload = if (data.size == length) data else data.copyOf(length)
@@ -135,6 +137,41 @@ class HsaeRfcommStream private constructor(
         }
     }
 
+    /** CarPlay 控制通道建立后断开 HSAE 的 A2DP，保留 RFCOMM、HFP 和蓝牙电源。 */
+    internal fun disconnectA2dpForCarPlay() {
+        synchronized(a2dpDisconnectLock) {
+            // 同一条 RFCOMM 流只处理一次，避免重复回调反复断开音频。
+            if (a2dpDisconnectAttempted) return
+            a2dpDisconnectAttempted = true
+        }
+
+        // HSAE 模块有两个蓝牙连接槽位；只断开报告为已连接的 A2DP。
+        for (index in A2DP_SLOT_INDICES) {
+            var remaining = A2DP_DISCONNECT_RETRIES
+            while (remaining > 0) {
+                val status = try {
+                    service.ANWBT_GetConnectStatus(A2DP_CONNECT_TYPE, index)
+                } catch (error: Exception) {
+                    Log.w(TAG, "HSAE A2DP status query failed index=$index", error)
+                    break
+                }
+                Log.i(TAG, "HSAE A2DP status index=$index status=$status remaining=$remaining")
+                if (status != A2DP_CONNECTED) break
+
+                // 与车机 CarLife 接口约定一致，断开失败时最多重试三次。
+                val result = try {
+                    service.ANWBT_A2DPDisconnect(index)
+                } catch (error: Exception) {
+                    Log.w(TAG, "HSAE A2DP disconnect failed index=$index", error)
+                    break
+                }
+                Log.i(TAG, "HSAE A2DP disconnect index=$index result=$result remaining=$remaining")
+                if (result == A2DP_DISCONNECT_SUCCESS) break
+                remaining--
+            }
+        }
+    }
+
     private fun takePendingLocked(maxBytes: Int): ByteArray? {
         val first = pending.peekFirst() ?: return null
         return if (first.size <= maxBytes) {
@@ -184,6 +221,12 @@ class HsaeRfcommStream private constructor(
 
     companion object {
         private const val TAG = "HsaeRfcommStream"
+        // HSAE 接口约定：2=A2DP，状态值 1=已连接，断开返回值 1=成功。
+        private const val A2DP_CONNECT_TYPE = 2
+        private const val A2DP_CONNECTED = 1
+        private const val A2DP_DISCONNECT_SUCCESS = 1
+        private const val A2DP_DISCONNECT_RETRIES = 3
+        private val A2DP_SLOT_INDICES = 0..1
         const val SERVICE_ACTION = "com.anwbtsdk.service.AnwPhoneLink"
         const val SERVICE_PACKAGE = "com.anwbtsdk.service"
         /** 服务绑定等待超时。 */

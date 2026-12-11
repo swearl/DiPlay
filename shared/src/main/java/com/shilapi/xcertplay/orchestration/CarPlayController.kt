@@ -17,6 +17,7 @@ import com.shilapi.xcertplay.bluetooth.CarPlayBluetoothAdapter
 import com.shilapi.xcertplay.bluetooth.CarPlayBluetoothAdapterFactory
 import com.shilapi.xcertplay.bluetooth.CarPlayBluetoothDevice
 import com.shilapi.xcertplay.bluetooth.HsaeBluetoothAdapter
+import com.shilapi.xcertplay.bluetooth.HsaeRfcommStream
 import com.shilapi.xcertplay.bluetooth.NativeBluetoothAdapter
 import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayListenerIdentity
@@ -1219,6 +1220,13 @@ class CarPlayController(
                 csm = channel
             }
             debugLog("wireless iAP2 CSM channel opened over RFCOMM")
+            // 仅 HSAE 模块需要释放蓝牙媒体声道；原生蓝牙保持系统默认行为。
+            if (adapter is HsaeBluetoothAdapter) {
+                (stream as? HsaeRfcommStream)?.let {
+                    debugLog("disconnecting HSAE A2DP after wireless iAP2 connection")
+                    it.disconnectA2dpForCarPlay()
+                }
+            }
             if (isStaleWirelessRun(generation)) {
                 return
             }

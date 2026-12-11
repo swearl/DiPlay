@@ -8,6 +8,12 @@ import android.os.RemoteException;
 
 public interface IAnwPhoneLink extends IInterface {
 
+    /** 查询指定蓝牙类型与槽位的连接状态；type=2 表示 A2DP。 */
+    int ANWBT_GetConnectStatus(int type, int index) throws RemoteException;
+
+    /** 断开指定槽位的 A2DP 音频连接，不影响 HFP 通话连接或蓝牙电源。 */
+    int ANWBT_A2DPDisconnect(int index) throws RemoteException;
+
     int ANWBT_SocketInit() throws RemoteException;
 
     int ANWBT_SocketDenit() throws RemoteException;
@@ -43,6 +49,9 @@ public interface IAnwPhoneLink extends IInterface {
     abstract class Stub extends Binder implements IAnwPhoneLink {
         private static final String DESCRIPTOR = "com.anwbtsdk.service.IAnwPhoneLink";
 
+        // 事务号由 HSAE Binder 接口定义，必须与车机服务端保持一致。
+        static final int TRANSACTION_ANWBT_GetConnectStatus = 23;
+        static final int TRANSACTION_ANWBT_A2DPDisconnect = 51;
         static final int TRANSACTION_ANWBT_SPPInit = 64;
         static final int TRANSACTION_ANWBT_SPPDenit = 65;
         static final int TRANSACTION_ANWBT_SPPConnect = 66;
@@ -90,6 +99,21 @@ public interface IAnwPhoneLink extends IInterface {
                 return true;
             }
             switch (code) {
+                case TRANSACTION_ANWBT_GetConnectStatus: {
+                    int _arg0 = data.readInt();
+                    int _arg1 = data.readInt();
+                    int _result = ANWBT_GetConnectStatus(_arg0, _arg1);
+                    reply.writeNoException();
+                    reply.writeInt(_result);
+                    return true;
+                }
+                case TRANSACTION_ANWBT_A2DPDisconnect: {
+                    int _arg0 = data.readInt();
+                    int _result = ANWBT_A2DPDisconnect(_arg0);
+                    reply.writeNoException();
+                    reply.writeInt(_result);
+                    return true;
+                }
                 case TRANSACTION_ANWBT_SocketInit: {
                     int _result = ANWBT_SocketInit();
                     reply.writeNoException();
@@ -254,6 +278,43 @@ public interface IAnwPhoneLink extends IInterface {
 
             public String getInterfaceDescriptor() {
                 return DESCRIPTOR;
+            }
+
+            @Override
+            public int ANWBT_GetConnectStatus(int type, int index) throws RemoteException {
+                Parcel _data = Parcel.obtain();
+                Parcel _reply = Parcel.obtain();
+                int _result;
+                try {
+                    _data.writeInterfaceToken(DESCRIPTOR);
+                    _data.writeInt(type);
+                    _data.writeInt(index);
+                    mRemote.transact(TRANSACTION_ANWBT_GetConnectStatus, _data, _reply, 0);
+                    _reply.readException();
+                    _result = _reply.readInt();
+                } finally {
+                    _reply.recycle();
+                    _data.recycle();
+                }
+                return _result;
+            }
+
+            @Override
+            public int ANWBT_A2DPDisconnect(int index) throws RemoteException {
+                Parcel _data = Parcel.obtain();
+                Parcel _reply = Parcel.obtain();
+                int _result;
+                try {
+                    _data.writeInterfaceToken(DESCRIPTOR);
+                    _data.writeInt(index);
+                    mRemote.transact(TRANSACTION_ANWBT_A2DPDisconnect, _data, _reply, 0);
+                    _reply.readException();
+                    _result = _reply.readInt();
+                } finally {
+                    _reply.recycle();
+                    _data.recycle();
+                }
+                return _result;
             }
 
             @Override
