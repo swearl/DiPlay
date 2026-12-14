@@ -1275,7 +1275,8 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
                 val titles = mutableListOf(settingsCategoryTitle(category))
                 searchIndexSink = titles
                 settingsCategoryContent(column())
-                for (title in titles) index.putIfAbsent(title, category)
+                // 精简移植：putIfAbsent 为 API 24+（Java 8 Map 默认方法），用 containsKey + put 等价替代
+                for (title in titles) if (!index.containsKey(title)) index[title] = category
             }
         } finally {
             searchIndexSink = null
