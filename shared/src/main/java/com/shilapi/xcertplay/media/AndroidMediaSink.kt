@@ -978,6 +978,8 @@ private class VideoDecoder(
     private var lastKeyFrameFedNs = 0L
     @Volatile private var lastRenderedNs = 0L
     @Volatile private var noOutputRebuilds = 0
+    // 看门狗升级标记：无输出重建时改用软解优先（仅 worker 线程读写，新 surface 时重置）。
+    private var escalateToSoftwareDecoder = false
     // The main screen keeps the historical log format; other screens are labelled.
     private val stats = VideoStats(statsLabel ?: if (streamType == MAIN_SCREEN_TYPE) "" else " stream=$streamType")
     // Running totals for the live FPS counter, read from the UI thread.
@@ -1099,6 +1101,16 @@ private class VideoDecoder(
                     if (outputThread == null) decoder?.let(::drainOutput)
                     stats.logIfDue()?.let(report)
                     if (referenceChain.needsKeyFrame && lastConfig != null && outputSurface != null) requestKeyFrameIfDue()
+                    // 无输出补帧：关键帧已喂入但仍未渲染出任何帧时，继续每秒请求关键帧（发送端
+                    // 每次都会在 ~200ms 内回一个 IDR）。QC 硬解在无低延迟参数时会攒帧延迟释放，
+                    // 回前台后的 ~1fps 空闲流永远攒不够输入，直到触摸产生帧突发才恢复；持续补送
+                    // IDR 促使其释放缓存帧。健康路径有渲染时本门自动关闭。
+                    if (!referenceChain.needsKeyFrame && outputSurface != null &&
+                        lastKeyFrameFedNs != 0L && lastRenderedNs < lastKeyFrameFedNs &&
+                        noOutputRebuilds < NO_OUTPUT_REBUILD_LIMIT
+                    ) {
+                        requestKeyFrameIfDue()
+                    }
                     // 无输出看门狗：关键帧已喂入但超过阈值仍无渲染输出时，重建解码器并再次请求
                     // 关键帧。回前台重建的解码器组件偶发接收输入却不吐帧（真机日志：喂入 IDR 后
                     // 22 秒零输出，直到触摸才恢复），此前的恢复链路只重发关键帧请求，覆盖不到
@@ -1109,6 +1121,8 @@ private class VideoDecoder(
                         System.nanoTime() - lastKeyFrameFedNs > NO_OUTPUT_RECOVER_NS
                     ) {
                         noOutputRebuilds++
+                        // 同配置硬件重建在两次真机日志中均无效（配置级问题），直接升级软解优先。
+                        escalateToSoftwareDecoder = true
                         recover("keyframe fed but no output")
                     }
                 } catch (error: Exception) {
@@ -1241,12 +1255,15 @@ private class VideoDecoder(
             MtkDecoderTuning.legacyAcodecDecoderName(mime) != null) maximumMtkMode else MtkDecoderMode.NONE
         var configured: ConfiguredVideoDecoder? = null
         var used: DecoderAttempt? = null
-        val attempts = videoDecoderAttempts(
-            requestedRate,
-            softwareDecoderName(mime),
-            requestedLowLatency,
-            requestedMtkMode,
-        )
+        val softwareName = softwareDecoderName(mime)
+        // 看门狗升级后软解 attempt 置首（软解无 QC 攒帧行为，逐帧立即输出），硬件尝试按原序
+        // 殿后回退；未升级时维持上游语义：软解仅在硬件全部配置失败时末位兜底。
+        val attempts = if (escalateToSoftwareDecoder && softwareName != null) {
+            listOf(DecoderAttempt(softwareName, tuned = false)) +
+                videoDecoderAttempts(requestedRate, null, requestedLowLatency, requestedMtkMode)
+        } else {
+            videoDecoderAttempts(requestedRate, softwareName, requestedLowLatency, requestedMtkMode)
+        }
         for (i in attempts.indices) {
             configured = tryConfigure(mime, csd, surface, attempts[i], atOnce)
             if (configured != null) { used = attempts[i]; break }
@@ -1424,8 +1441,15 @@ private class VideoDecoder(
     /** Android 12 lets a codec list its vendor parameters; 精简移植：目标平台 API 19 不支持。 */
     private fun listsPictureOrder(codec: MediaCodec): Boolean = false
 
-    /** 精简移植：isSoftwareOnly 为 API 29+，目标平台不识别软件解码器。 */
-    private fun softwareDecoderName(mime: String): String? = null
+    /** KitKat 仅 AOSP 软解可用；API 19 无 isSoftwareOnly/supportedTypes，按固定名静态枚举。 */
+    private fun softwareDecoderName(mime: String): String? {
+        if (mime != MediaFormat.MIMETYPE_VIDEO_AVC) return null
+        for (i in 0 until MediaCodecList.getCodecCount()) {
+            val name = runCatching { MediaCodecList.getCodecInfoAt(i).name }.getOrNull() ?: continue
+            if (name.startsWith(AVC_SOFTWARE_DECODER_NAME)) return name
+        }
+        return null
+    }
 
     private fun createDecoder(mime: String): MediaCodec {
         // 精简移植：删除了 Android 10+ 的软件 HEVC 解码器优先路径（isSoftwareOnly 为 API 29+）。
@@ -1490,6 +1514,7 @@ private class VideoDecoder(
         lastKeyFrameFedNs = 0L
         lastRenderedNs = 0L
         noOutputRebuilds = 0
+        escalateToSoftwareDecoder = false
         lastConfig?.let(::configureDecoder)
     }
 
@@ -1739,7 +1764,9 @@ private class VideoDecoder(
 
     private companion object {
         const val TAG = "xcertplay-usb"
-        const val MAX_INPUT_SIZE = 8 * 1024 * 1024
+        // 输入缓冲按此尺寸分配（仅 tuned 尝试设置）：8MB 在本机（API 19 QC OMX）导致 tuned
+        // 尝试 100% 配置失败（多缓冲大块分配失败），实测单帧最大约百余 KB，2MB 留足余量。
+        const val MAX_INPUT_SIZE = 2 * 1024 * 1024
         // The output thread's wait for a decoded frame; a release waits at most this long for it to return.
         const val OUTPUT_TIMEOUT_US = 10_000L
         const val OUTPUT_IDLE_WAIT_MS = 10L
@@ -1758,6 +1785,8 @@ private class VideoDecoder(
         // 3 秒为 10 倍余量）；连续重建达上限仍无输出则停止（防无限循环），渲染一次即清零。
         const val NO_OUTPUT_RECOVER_NS = 3_000_000_000L
         const val NO_OUTPUT_REBUILD_LIMIT = 3
+        // AOSP KitKat 软解 AVC 的固定组件名（看门狗升级时优先使用）。
+        const val AVC_SOFTWARE_DECODER_NAME = "OMX.google.h264.decoder"
         // configure 尝试之间的退避时长：给上一个失败实例的异步 release 留出完成时间。
         const val CONFIGURE_RETRY_BACKOFF_MS = 150L
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
