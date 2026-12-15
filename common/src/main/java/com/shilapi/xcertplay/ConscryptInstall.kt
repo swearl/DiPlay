@@ -19,8 +19,9 @@ import org.conscrypt.Conscrypt
  */
 internal object ConscryptInstall {
     /** 幂等安装：已注册或创建失败（异常环境）时跳过，绝不影响启动流程。 */
-    fun install() {
-        if (Security.getProvider(Conscrypt.PROVIDER_NAME) != null) return
-        runCatching { Security.addProvider(Conscrypt.newProvider()) }
+    fun install() = runCatching {
+        val provider = Conscrypt.newProvider()
+        // Conscrypt 2.5.2 未在公共 API 暴露 PROVIDER_NAME 常量，用 Provider 实例的注册名判重
+        if (Security.getProvider(provider.name) == null) Security.addProvider(provider)
     }
 }
