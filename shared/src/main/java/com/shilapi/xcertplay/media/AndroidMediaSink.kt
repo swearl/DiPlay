@@ -973,6 +973,11 @@ private class VideoDecoder(
     private val referenceChain = VideoReferenceChain()
     private val backlogRecovery = VideoBacklogRecovery()
     private var lastKeyFrameRequestNs = 0L
+    // 无输出看门狗：关键帧喂入时间仅在 worker 线程读写；最近渲染时间与连续无输出重建次数
+    // 还会被输出线程写入（dedicatedOutputThread 可为真），用 @Volatile 保证可见性与 32 位平台原子性。
+    private var lastKeyFrameFedNs = 0L
+    @Volatile private var lastRenderedNs = 0L
+    @Volatile private var noOutputRebuilds = 0
     // The main screen keeps the historical log format; other screens are labelled.
     private val stats = VideoStats(statsLabel ?: if (streamType == MAIN_SCREEN_TYPE) "" else " stream=$streamType")
     // Running totals for the live FPS counter, read from the UI thread.
@@ -1094,6 +1099,18 @@ private class VideoDecoder(
                     if (outputThread == null) decoder?.let(::drainOutput)
                     stats.logIfDue()?.let(report)
                     if (referenceChain.needsKeyFrame && lastConfig != null && outputSurface != null) requestKeyFrameIfDue()
+                    // 无输出看门狗：关键帧已喂入但超过阈值仍无渲染输出时，重建解码器并再次请求
+                    // 关键帧。回前台重建的解码器组件偶发接收输入却不吐帧（真机日志：喂入 IDR 后
+                    // 22 秒零输出，直到触摸才恢复），此前的恢复链路只重发关键帧请求，覆盖不到
+                    // "已喂入关键帧但不渲染"的情况。
+                    if (!referenceChain.needsKeyFrame && decoder != null && outputSurface != null &&
+                        lastKeyFrameFedNs != 0L && lastRenderedNs < lastKeyFrameFedNs &&
+                        noOutputRebuilds < NO_OUTPUT_REBUILD_LIMIT &&
+                        System.nanoTime() - lastKeyFrameFedNs > NO_OUTPUT_RECOVER_NS
+                    ) {
+                        noOutputRebuilds++
+                        recover("keyframe fed but no output")
+                    }
                 } catch (error: Exception) {
                     onJobFailure(job?.javaClass?.simpleName ?: "drain", error)
                 } catch (error: LinkageError) {
@@ -1224,14 +1241,19 @@ private class VideoDecoder(
             MtkDecoderTuning.legacyAcodecDecoderName(mime) != null) maximumMtkMode else MtkDecoderMode.NONE
         var configured: ConfiguredVideoDecoder? = null
         var used: DecoderAttempt? = null
-        for (attempt in videoDecoderAttempts(
+        val attempts = videoDecoderAttempts(
             requestedRate,
             softwareDecoderName(mime),
             requestedLowLatency,
             requestedMtkMode,
-        )) {
-            configured = tryConfigure(mime, csd, surface, attempt, atOnce)
-            if (configured != null) { used = attempt; break }
+        )
+        for (i in attempts.indices) {
+            configured = tryConfigure(mime, csd, surface, attempts[i], atOnce)
+            if (configured != null) { used = attempts[i]; break }
+            // MediaCodec.release 内部异步完成：失败后立即重建同名组件存在释放/重建竞态
+            // （真机日志：首次 configure 失败后立即重建的实例接收输入却长期无输出），
+            // 稍作退避再尝试下一个。worker 正在关闭时提前返回。
+            if (i < attempts.size - 1 && !backoffBeforeRetry()) return
         }
         if (configured == null) {
             queue.discardCurrentChain()
@@ -1321,6 +1343,15 @@ private class VideoDecoder(
         val codecName: String,
         val mtkMode: MtkDecoderMode,
     )
+
+    /** configure 尝试失败后的退避；返回 false 表示线程被中断（worker 正在关闭）。 */
+    private fun backoffBeforeRetry(): Boolean = try {
+        Thread.sleep(CONFIGURE_RETRY_BACKOFF_MS)
+        true
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
 
     private fun tryConfigure(
         mime: String,
@@ -1454,6 +1485,11 @@ private class VideoDecoder(
         releaseDecoder()
         queue.discardCurrentChain()
         referenceChain.reset()
+        // 回前台立即请求关键帧：清除限流时间戳，避免被后台期间的请求最多延迟 1 秒。
+        lastKeyFrameRequestNs = 0L
+        lastKeyFrameFedNs = 0L
+        lastRenderedNs = 0L
+        noOutputRebuilds = 0
         lastConfig?.let(::configureDecoder)
     }
 
@@ -1462,6 +1498,8 @@ private class VideoDecoder(
         val config = lastConfig ?: return
         if (outputSurface == null) return
         if (annexB.isEmpty()) { recover("invalid video access unit"); return }
+        // 记录喂入前是否等待关键帧：成功入队后即为看门狗标记"关键帧已喂入"的时间点。
+        val neededKeyFrame = referenceChain.needsKeyFrame
         if (!referenceChain.accepts(annexB, config.codec)) {
             requestKeyFrameIfDue()
             return
@@ -1523,6 +1561,7 @@ private class VideoDecoder(
             }
             codec.queueInputBuffer(index, 0, annexB.size, presentationUs, 0)
             referenceChain.onQueued()
+            if (neededKeyFrame) lastKeyFrameFedNs = System.nanoTime()
         } else {
             recover("video frame exceeded codec input capacity")
             return
@@ -1538,6 +1577,8 @@ private class VideoDecoder(
         releaseDecoder()
         queue.discardCurrentChain()
         referenceChain.reset()
+        // 清除关键帧喂入标记：needsKeyFrame 复位本身会阻塞看门狗，这里同步重置避免残留旧时间戳。
+        lastKeyFrameFedNs = 0L
         requestKeyFrameIfDue()
     }
 
@@ -1595,6 +1636,8 @@ private class VideoDecoder(
                     codec.releaseOutputBuffer(index, render)
                 }
                 if (shown) {
+                    lastRenderedNs = now
+                    noOutputRebuilds = 0
                     stats.onRendered()
                     liveRendered.incrementAndGet()
                 }
@@ -1711,6 +1754,12 @@ private class VideoDecoder(
         const val SENDER_PAUSE_NS = 120_000_000L
         // Frames before a pause that wait for it: the decoder holds about two, sometimes three.
         const val PAUSE_HELD_FRAMES = 3
+        // 无输出看门狗：关键帧喂入后超过该时长仍无渲染输出则重建解码器（本机解码 p90 约 300ms，
+        // 3 秒为 10 倍余量）；连续重建达上限仍无输出则停止（防无限循环），渲染一次即清零。
+        const val NO_OUTPUT_RECOVER_NS = 3_000_000_000L
+        const val NO_OUTPUT_REBUILD_LIMIT = 3
+        // configure 尝试之间的退避时长：给上一个失败实例的异步 release 留出完成时间。
+        const val CONFIGURE_RETRY_BACKOFF_MS = 150L
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
 }
