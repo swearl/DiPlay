@@ -12,6 +12,8 @@ internal object DiPlayBootstrap {
     @Volatile private var ready = false
 
     @Synchronized fun ensure(context: Context, mfiTarget: MfiTarget) {
+        // 最早处注册 Conscrypt（BoringSSL native），保证会话线程创建前完成（见 ConscryptInstall）
+        ConscryptInstall.install()
         if (mfiTarget != MfiTarget.LOCAL) return
         if (ready) return
         // API 19 无 noBackupFilesDir（API 21），且 API 19 无自动备份机制，filesDir 行为等价
