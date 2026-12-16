@@ -34,6 +34,7 @@ import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.airplay.VideoInCar
 import com.shilapi.xcertplay.airplay.VideoPlaybackDelivery
 // 精简移植：BydBluetoothSuspend / BydNavigationOutputs（BYD 蓝牙挂起与导航输出）已删除
+import com.shilapi.xcertplay.dueros.CoDriverVoiceReleaser
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
 import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
@@ -168,6 +169,8 @@ class CarPlayController(
     private enum class Phase { IDLE, MFI, WIRELESS, IPHONE, REENUMERATION, DATAPATHS, CONTROL }
 
     private val appContext = context.applicationContext
+    // DuerOS 语音释放器：CarPlay 连接时释放车机语音（asr.tool/disable_asr），断开时恢复
+    private val duerosVoice = CoDriverVoiceReleaser(context) { debugLog(it) }
     private val diagnosticAttempt = diagnosticAttempts.incrementAndGet()
     private val diagnosticRun = AtomicInteger()
     private val usbManager: UsbManager? = (context.getSystemService(Context.USB_SERVICE) as? UsbManager)
@@ -333,6 +336,8 @@ class CarPlayController(
             val replacement = activeSession !== session
             if (replacement) {
                 com.shilapi.xcertplay.glance.CarPlayGlance.setConnected(true)
+                // 连接成功即释放 DuerOS 语音，避免其常驻唤醒词/ASR 导致车机语音没声音、出错
+                duerosVoice.onCarPlayConnected()
                 // The gear may have changed since /info.
                 if (videoListener != null) {
                     val delivery = session.setVideoPlaybackAllowed(VideoInCar.allowed)
@@ -355,6 +360,8 @@ class CarPlayController(
                 // 精简移植恢复：会话结束丢弃封面回放快照，避免陈旧封面被新会话重放。
                 synchronized(albumReplayLock) { initialArtworkReplay = null }
                 com.shilapi.xcertplay.glance.CarPlayGlance.setConnected(false)
+                // 活动会话结束，恢复 DuerOS 语音供车机自身使用
+                duerosVoice.onCarPlayDisconnected()
                 videoListener?.onVideoSessionEnded()
                 synchronized(playbackStatus) {
                     val wasPlaying = playbackStatus.playing
@@ -680,6 +687,8 @@ class CarPlayController(
         videoGate?.close()
         com.shilapi.xcertplay.glance.CarPlayGlance.setConnected(false)
         closeReceivers()
+        // 控制器关闭：兜底恢复 DuerOS 语音并解绑 CoDriver 服务
+        duerosVoice.release()
         availabilityPollGeneration.incrementAndGet()
         permissionPollGeneration += 1
         touchExecutor.shutdownNow()
