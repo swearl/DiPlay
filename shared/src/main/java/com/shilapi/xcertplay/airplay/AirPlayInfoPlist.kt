@@ -50,7 +50,7 @@ object AirPlayInfoPlist {
         )
         if (!config.disableAudioOutput) {
             info["audioLatencies"] = audioLatencies()
-            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio, config.microphoneOpus,
+            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio,
                 config.speechWithout8And16Khz, config.callAtCallRate)
         }
         info["extendedFeatures"] = listOf("vocoderInfo", "enhancedRequestCarUI")
@@ -123,7 +123,6 @@ object AirPlayInfoPlist {
         entertainmentRate: Int,
         microphone: Boolean,
         mainBuffered: Boolean = false,
-        microphoneOpus: Boolean = true,
         speechWithout8And16Khz: Boolean = false,
         callAtCallRate: Boolean = false,
     ): List<Map<String, Any?>> {
@@ -143,14 +142,12 @@ object AirPlayInfoPlist {
         // PCM 8 kHz and 16 kHz, mono and stereo.
         val speech = if (speechWithout8And16Khz) pcm and 0x3c.inv() else pcm
         val pcmMono = 0x154 or (if (is48) 0x4000 else 0x400)
-        val opus = 0x70000000
         val aacLc = if (is48) 0x800000 else 0x400000
-        // Calls at their own rate: PCM mono at the vocoder rates (8, 16, 24, 32 kHz), no Opus and no 44.1/48 kHz.
-        val telephonyOutput = if (callAtCallRate) 0x154 else pcmMono or opus
+        // Calls at their own rate: PCM mono at the vocoder rates (8, 16, 24, 32 kHz), no 44.1/48 kHz.
+        val telephonyOutput = if (callAtCallRate) 0x154 else pcmMono
         val pcmInput = if (microphone) pcmMono else null
-        // Retain Opus whenever platform or bundled software encoding is usable. PCM-only wireless
-        // negotiation is not a universal fallback; a missing MediaCodec encoder is insufficient.
-        val wirelessInput = if (microphone) (if (microphoneOpus) pcmMono or opus else pcmMono) else null
+        // 精简移植：已移除 Opus 支持，麦克风与各输出流一律以 PCM 协商。
+        val wirelessInput = if (microphone) pcmMono else null
         // The iPhone picks one audioFormat for both directions of the call stream, so the call microphone is offered
         // at the same rates; otherwise a 48 kHz microphone offer let it keep choosing 48 kHz.
         val telephonyInput = if (callAtCallRate && microphone) 0x154 else wirelessInput
@@ -158,12 +155,12 @@ object AirPlayInfoPlist {
         return listOf(
             format(100, "compatibility", pcm, pcmInput),
             format(101, "compatibility", pcm),
-            format(100, "default", speech or opus, wirelessInput),
-            format(100, "alert", speech or opus),
+            format(100, "default", speech, wirelessInput),
+            format(100, "alert", speech),
             format(100, "media", pcm),
             format(100, "telephony", telephonyOutput, telephonyInput),
-            format(100, "speechRecognition", pcmMono or opus, wirelessInput),
-            format(101, "default", speech or opus),
+            format(100, "speechRecognition", pcmMono, wirelessInput),
+            format(101, "default", speech),
             format(102, "media", aacLc),
         ) + if (mainBuffered) {
             // The buffered music stream; the iPhone (iOS 27) opened it only with AAC-LC, not PCM or ALAC.

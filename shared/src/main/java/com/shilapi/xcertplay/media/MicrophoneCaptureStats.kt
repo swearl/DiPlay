@@ -4,7 +4,7 @@ import android.media.MediaRecorder
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
 
 internal enum class MicrophoneFailureStage {
-    MIN_BUFFER, ENCODER, RECORDER_CREATION, RECORDER_INITIALIZATION, SOCKET_CREATION,
+    MIN_BUFFER, RECORDER_CREATION, RECORDER_INITIALIZATION, SOCKET_CREATION,
     RECORDING, READ, CAPTURE, START,
 }
 
