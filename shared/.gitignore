@@ -1,3 +1,6 @@
 /build
 *.p7b
 *.pk8
+# libopus 第三方源码由 scripts/fetch_libopus.py 拉取，整个目录不入库
+/src/main/jni/libopus/
+

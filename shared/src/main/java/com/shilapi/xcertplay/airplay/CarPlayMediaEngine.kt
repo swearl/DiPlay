@@ -493,7 +493,9 @@ class CarPlayMediaEngine(
         val buffered = bufferedStreams[session]
         if (active.isEmpty() && buffered == null) return null
         val streams = active.map { meta ->
-            // sampleTime counts on the stream's RTP clock.
+            // sampleTime counts on the stream's RTP clock. Counted at the 48 kHz Opus decode rate,
+            // a 16 kHz call stream ran 3x ahead of the audio that had arrived, 14.5 s ahead after
+            // 20 s, in a call whose far end the driver could not understand (#473).
             val clockRate = meta.format.rtpClockRate
             val entry = linkedMapOf<String, Any?>(
                 "type" to meta.type,
@@ -634,11 +636,19 @@ class CarPlayMediaEngine(
         if (port !in 1..65535) return null
         val host = session.remoteAddress ?: return null
         val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY) ?: return null
+        val formatBits = (stream["audioFormat"] as? Number)?.toLong() ?: 0L
         val framesPerPacket = (stream["framesPerPacket"] as? Number)?.toInt() ?: 0
-        val frameMillis = if (framesPerPacket > 0) {
+        val frameMillis = if (format.codec == AudioCodecKind.OPUS) {
+            20
+        } else if (framesPerPacket > 0) {
             Math.round(framesPerPacket * 1000.0 / format.sampleRate).toInt().coerceIn(5, 60)
         } else {
             MicrophoneConfig.pcmFrameMillis(format.sampleRate, format.channels)
+        }
+        val opusBitrate = when {
+            formatBits and OPUS_48K != 0L -> 96_000
+            formatBits and OPUS_24K != 0L -> 64_000
+            else -> 48_000
         }
         return MicrophoneConfig(
             audioType = format.audioType,
@@ -650,6 +660,8 @@ class CarPlayMediaEngine(
             port = port,
             key = key,
             codec = format.codec,
+            bitrate = if (format.codec == AudioCodecKind.OPUS) opusBitrate else null,
+            opusClockRate = MicrophoneConfig.opusClockRate(formatBits),
         )
     }
 
@@ -698,6 +710,8 @@ class CarPlayMediaEngine(
         private const val IAP_DATASTREAM_UUID = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2"
         private const val VIDEO_SETTINGS_STREAM_ID = 2L
         private const val FIRST_REMOTE_CONTROL_STREAM_ID = 3L
+        private const val OPUS_24K = 0x20000000L
+        private const val OPUS_48K = 0x40000000L
     }
 }
 

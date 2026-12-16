@@ -76,6 +76,12 @@ data class AirPlayConfig(
     val hevc: Boolean = false,
     val disableAudioOutput: Boolean = false,
     val microphone: Boolean = false,
+    /**
+     * Whether to offer Opus alongside PCM for the microphone. Both platform and bundled software
+     * encoding count toward [com.shilapi.xcertplay.media.OpusEncoderSupport]; an older Android
+     * version or absent MediaCodec encoder alone must not remove the wireless Opus formats.
+     */
+    val microphoneOpus: Boolean = true,
     val manufacturer: String = "xcertplay",
     val model: String = "xcertplay",
     val oemLabel: String = "xcertplay",
@@ -93,10 +99,10 @@ data class AirPlayConfig(
      */
     val speechWithout8And16Khz: Boolean = false,
     /**
-     * Calls arrive as a narrowband vocoder stream (8 kHz on the test car, `vocoderInfo`). When set, the call's
-     * output offer is PCM at 8, 16, 24 and 32 kHz only, so the iPhone picks the call's own rate, as the stock
-     * CarPlay receiver does. The call's microphone offer is restricted the same way, because the iPhone picks
-     * one format for both directions.
+     * Calls arrive as a narrowband vocoder stream (8 kHz on the test car, `vocoderInfo`), which DiPlay otherwise
+     * plays through a 48 kHz Opus stream. When set, the call's output offer is PCM at 8, 16, 24 and 32 kHz only,
+     * so the iPhone picks the call's own rate, as the stock CarPlay receiver does. The call's microphone offer is
+     * restricted the same way, because the iPhone picks one format for both directions.
      */
     val callAtCallRate: Boolean = false,
 )

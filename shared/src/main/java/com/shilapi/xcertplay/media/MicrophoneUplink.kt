@@ -8,6 +8,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
+import com.shilapi.xcertplay.airplay.AudioCodecKind
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
 import com.shilapi.xcertplay.airplay.MicrophoneCounters
 import com.shilapi.xcertplay.airplay.MicrophonePacketizer
@@ -34,6 +35,9 @@ internal class MicrophoneUplink(
     private val echoCancellerFactory: (Int, Int, Int) -> CallEchoCanceller? = { frame, rate, tail ->
         SpeexEchoCanceller.create(frame, rate, tail)
     },
+    private val opusEncoderFactory: (Int) -> MicrophoneOpusEncoder? = { bitrate ->
+        MicrophoneOpusEncoders.create(bitrate)
+    },
     private val noAudioRestartMillis: Long = NO_AUDIO_RESTART_MILLIS,
     /** Read for a report window that recorded no sound; see [silenceDetail]. */
     private val audioManager: AudioManager? = null,
@@ -45,6 +49,7 @@ internal class MicrophoneUplink(
     })
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var opusEncoder: MicrophoneOpusEncoder? = null
     @Volatile private var effects: List<AudioEffect> = emptyList()
     @Volatile private var echoCanceller: CallEchoCanceller? = null
     private var thread: Thread? = null
@@ -77,6 +82,23 @@ internal class MicrophoneUplink(
             else -> MediaRecorder.AudioSource.MIC
         }
         stats.useSource(source)
+        val nextEncoder = if (config.codec == AudioCodecKind.OPUS) {
+            opusEncoderFactory(config.bitrate ?: 48_000)
+        } else {
+            null
+        }
+        if (config.codec == AudioCodecKind.OPUS && nextEncoder == null) {
+            Log.w(TAG, "microphone Opus encoder is unavailable")
+            stats.failure(MicrophoneFailureStage.ENCODER)
+            running.set(false)
+            return false
+        }
+        if (nextEncoder != null) {
+            val message = "Microphone: encoder type=${config.audioType} codec=OPUS " +
+                "implementation=${nextEncoder.implementation}"
+            Log.i(TAG, message)
+            runCatching { onDiagnostic(message) }
+        }
         val bufferSize = maxOf(minBuffer * 2, config.frameBytes * 4)
         // Some head units throw on VOICE_RECOGNITION at build(); VOICE_COMMUNICATION works there.
         val nextRecorder = createRecorder(source, channelMask, bufferSize)
@@ -87,6 +109,7 @@ internal class MicrophoneUplink(
                 null
             }
         if (nextRecorder == null) {
+            nextEncoder?.close()
             running.set(false)
             return false
         }
@@ -99,12 +122,14 @@ internal class MicrophoneUplink(
             Log.e(TAG, "microphone socket creation failed", error)
             stats.failure(MicrophoneFailureStage.SOCKET_CREATION, error)
             nextRecorder.release()
+            nextEncoder?.close()
             running.set(false)
             return false
         }
 
         recorder = nextRecorder
         socket = nextSocket
+        opusEncoder = nextEncoder
         return try {
             if (config.audioType == "telephony") {
                 echoCanceller = createEchoCanceller()
@@ -342,14 +367,20 @@ internal class MicrophoneUplink(
     }
 
     private fun sendFrame(socket: DatagramSocket, counters: MicrophoneCounters, frame: ByteArray) {
-        val body = MicrophonePacketizer.toWirePcm(frame)
-        stats.encoded(1, 0)
-        sendPacket(
-            socket = socket,
-            counters = counters,
-            body = body,
-            samples = config.rtpSamplesPerPacket,
-        )
+        val bodies = if (config.codec == AudioCodecKind.OPUS) {
+            opusEncoder?.encode(frame).orEmpty()
+        } else {
+            listOf(MicrophonePacketizer.toWirePcm(frame))
+        }
+        stats.encoded(bodies.size, if (bodies.isEmpty()) 1 else bodies.count { it.isEmpty() })
+        bodies.forEach { body ->
+            sendPacket(
+                socket = socket,
+                counters = counters,
+                body = body,
+                samples = config.rtpSamplesPerPacket,
+            )
+        }
     }
 
     private fun sendPacket(
@@ -465,6 +496,9 @@ internal class MicrophoneUplink(
         } catch (_: Exception) {
             // Best effort.
         }
+        val currentEncoder = opusEncoder
+        opusEncoder = null
+        currentEncoder?.close()
     }
 
     private companion object {

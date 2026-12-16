@@ -1813,7 +1813,7 @@ private fun MediaFormat.intOrNull(key: String): Int? =
         }
     }
 
-/** Decodes AAC-LC to PCM and plays it, or plays wired LPCM directly. */
+/** 解码播放：AAC-LC 走 MediaCodec，Opus 走 native libopus 软解，wired LPCM 直写。 */
 private class AudioRenderer(
     val format: AudioFormat,
     private val advancedAudioChannelMapping: Boolean,
@@ -1846,6 +1846,8 @@ private class AudioRenderer(
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
+    // OPUS 下行软解器（native libopus）；AAC/LPCM 不使用
+    private var opusDecoder: NativeOpusCodec.Decoder? = null
     private var track: AudioTrack? = null
     @Volatile private var navigationAttenuationDb = 0
     private var appliedNavigationAttenuationDb: Int? = null
@@ -1861,9 +1863,11 @@ private class AudioRenderer(
     private var fadeApplied = false
     private var droppedPacketsLogged = false
     private var firstAacPayloadLogged = false
+    private var firstOpusShortPacketLogged = false
     private var firstInputQueuedLogged = false
     private var inputQueued = 0
     private var inputDropped = 0
+    private var shortOpusPackets = 0
     private var decoderUnavailablePackets = 0
     private var outputBuffers = 0
     private var firstPcmLogged = false
@@ -1963,6 +1967,8 @@ private class AudioRenderer(
                 "mediaChannel=$mediaChannel navigationChannel=$navigationChannel focus=$audioFocusEnabled") }
             when (format.codec) {
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
+                // 精简移植：API 19 无平台 audio/opus 组件，OPUS 直接用 native libopus 软解
+                AudioCodecKind.OPUS -> configureOpusDecoder()
                 AudioCodecKind.LPCM -> Unit
             }
             createTrack()
@@ -2001,6 +2007,7 @@ private class AudioRenderer(
 
     private fun configureCodec(mime: String) {
         diagnosticStage = "decoder-format"
+        // 精简移植：仅 AAC 走 MediaCodec（OPUS 改走 native libopus，见 configureOpusDecoder）
         val mediaFormat = MediaFormat().apply {
             setString(MediaFormat.KEY_MIME, mime)
             setInteger(MediaFormat.KEY_SAMPLE_RATE, format.sampleRate)
@@ -2009,13 +2016,11 @@ private class AudioRenderer(
             setInteger(MediaFormat.KEY_IS_ADTS, 1)
             setByteBuffer("csd-0", ByteBuffer.wrap(aacAudioSpecificConfig()))
         }
-        if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
-            Log.i(
-                TAG,
-                "audio AAC config rate=${format.sampleRate} channels=${format.channels} " +
-                    "csd0=${aacAudioSpecificConfig().toHexString()}",
-            )
-        }
+        Log.i(
+            TAG,
+            "audio AAC config rate=${format.sampleRate} channels=${format.channels} " +
+                "csd0=${aacAudioSpecificConfig().toHexString()}",
+        )
         codec = try {
             MediaCodecStartup.create(
                 create = { diagnosticStage = "decoder-create"; MediaCodec.createDecoderByType(mime) },
@@ -2239,6 +2244,31 @@ private class AudioRenderer(
         AudioContentType.SPEECH -> AudioAttributes.CONTENT_TYPE_SPEECH
     }
 
+    /**
+     * OPUS 下行：API 19 无平台 audio/opus 编解码组件，直接创建 native libopus 软解器
+     * （libdiplay_opus.so，源码由 scripts/fetch_libopus.py 拉取，编译见 jni/Android.mk）。
+     */
+    private fun configureOpusDecoder() {
+        diagnosticStage = "decoder-create"
+        if (!NativeOpusCodec.available) {
+            Log.w(TAG, "audio native opus library unavailable codec=OPUS")
+            report("Audio: decoder unavailable audioType=${format.audioType} codec=OPUS reason=native-missing")
+            return
+        }
+        val decoder = NativeOpusCodec.Decoder(format.sampleRate, format.channels)
+        if (decoder.isReady) {
+            opusDecoder = decoder
+            report(
+                "Audio: decoder ready audioType=${format.audioType} codec=OPUS " +
+                    "implementation=native rate=${format.sampleRate} channels=${format.channels}",
+            )
+        } else {
+            decoder.close()
+            Log.w(TAG, "audio native opus decoder create failed rate=${format.sampleRate} channels=${format.channels}")
+            report("Audio: decoder unavailable audioType=${format.audioType} codec=OPUS reason=native-create-failed")
+        }
+    }
+
     private fun handle(packet: AudioPacket) {
         if (queue.isEmpty()) {
             droppedPacketsLogged = false
@@ -2262,6 +2292,32 @@ private class AudioRenderer(
                         timestampUs,
                     )
                 }
+            }
+            AudioCodecKind.OPUS -> {
+                val accessUnit = rtp.copyOfRange(12, rtp.size)
+                if (accessUnit.size < MIN_OPUS_PACKET_BYTES) {
+                    shortOpusPackets++
+                    if (!firstOpusShortPacketLogged) {
+                        firstOpusShortPacketLogged = true
+                        Log.i(
+                            TAG,
+                            "audio Opus skipping short packet bytes=${accessUnit.size}",
+                        )
+                    }
+                    return
+                }
+                val decoder = opusDecoder
+                if (decoder == null) {
+                    decoderUnavailablePackets++
+                    return
+                }
+                // native 软解输出 16-bit LE PCM，无需 byteSwapS16
+                val pcm = decoder.decode(accessUnit, 0, accessUnit.size)
+                if (pcm == null) {
+                    decoderUnavailablePackets++
+                    return
+                }
+                writePcm(pcm)
             }
         }
     }
@@ -2587,7 +2643,7 @@ private class AudioRenderer(
             // Keep this separate: the exported diagnostic recorder caps each line at 700 characters.
             val decoderLine = "Audio: decoder stats audioType=${format.audioType} codec=${format.codec} " +
                 "inputQueuedTotal=$inputQueued inputDroppedTotal=$inputDropped " +
-                "decoderUnavailablePacketsTotal=$decoderUnavailablePackets " +
+                "shortOpusPacketsTotal=$shortOpusPackets decoderUnavailablePacketsTotal=$decoderUnavailablePackets " +
                 "outputBuffersTotal=$outputBuffers ended=$force"
             Log.i(STATS_TAG, decoderLine)
             runCatching { report(decoderLine) }
@@ -2647,6 +2703,9 @@ private class AudioRenderer(
                 // Best effort.
             }
         }
+        // 关闭 native opus 软解器（若存在）
+        runCatching { opusDecoder?.close() }
+        opusDecoder = null
         val track = track
         this.track = null
         if (track != null) {
@@ -2671,6 +2730,7 @@ private class AudioRenderer(
     private companion object {
         const val TAG = "xcertplay-usb"
         const val AAC_OBJECT_TYPE_LC = 2
+        const val MIN_OPUS_PACKET_BYTES = 4
         const val INPUT_TIMEOUT_US = 10_000L
         const val AUDIO_INPUT_WAIT_NS = 100_000_000L
         const val AUDIO_POLL_MILLIS = 10L
