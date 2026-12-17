@@ -1230,10 +1230,15 @@ class CarPlayController(
             }
             debugLog("wireless iAP2 CSM channel opened over RFCOMM")
             // 仅 HSAE 模块需要释放蓝牙媒体声道；原生蓝牙保持系统默认行为。
+            // 开启"通过车辆蓝牙播放"时保留 A2DP，音频改由 iPhone 与车机的蓝牙链路承载。
             if (adapter is HsaeBluetoothAdapter) {
-                (stream as? HsaeRfcommStream)?.let {
-                    debugLog("disconnecting HSAE A2DP after wireless iAP2 connection")
-                    it.disconnectA2dpForCarPlay()
+                if (airPlayConfig.disableAudioOutput) {
+                    debugLog("keeping HSAE A2DP connected: car Bluetooth audio is enabled")
+                } else {
+                    (stream as? HsaeRfcommStream)?.let {
+                        debugLog("disconnecting HSAE A2DP after wireless iAP2 connection")
+                        it.disconnectA2dpForCarPlay()
+                    }
                 }
             }
             if (isStaleWirelessRun(generation)) {
