@@ -29,12 +29,12 @@ internal object UpdateClient {
     // 发布仓库：swearl/DiPlay，Release tag 形如 v{versionName}-{versionCode}
     // Android 4.4 系统 HttpsURLConnection（内置 okhttp + 系统 Conscrypt）缺 AEAD(GCM)
     // 套件、且部分 OEM 框架强制 SSLv3-only ConnectionSpec，直连必握手失败，
-    // 因此改用内置 Conscrypt + okhttp3 OkUrlFactory 的独立 TLS 栈；版本检查不走
-    // API JSON，用 release 网页两步解析（latest 页取 tag，expanded_assets 页取资产
-    // 链接），抓取与下载均镜像优先、直连回退。
-    private const val RELEASES_PAGE = "https://github.com/swearl/DiPlay/releases"
-    internal val LATEST_PAGE_URL = "$RELEASES_PAGE/latest"
-    internal fun expandedAssetsUrl(tag: String) = "$RELEASES_PAGE/expanded_assets/$tag"
+    // 因此改用内置 Conscrypt + okhttp3 OkUrlFactory 的独立 TLS 栈；版本检查走
+    // api.github.com 的 releases/latest JSON 端点，一次请求同时取得 tag 与资产
+    // 列表，抓取与下载均镜像优先、直连回退。
+    internal const val LATEST_RELEASE_API_URL =
+        "https://api.github.com/repos/swearl/DiPlay/releases/latest"
+    internal const val GITHUB_JSON_ACCEPT = "application/vnd.github+json"
     private const val CONNECT_TIMEOUT_MILLIS = 10_000
     private const val READ_TIMEOUT_MILLIS = 30_000
     // Far above the release APKs (under 20 MB at v0.2.21). It stops a body that never ends.
@@ -42,8 +42,8 @@ internal object UpdateClient {
     private const val MAXIMUM_TEXT_BYTES = 4 * 1024 * 1024
     private const val BUFFER_BYTES = 64 * 1024
     // 镜像优先的前缀，$url 为原始 GitHub 链接；最后回退到原始链接。
-    // gh-proxy.com 兼容 Android 4.4 的 CBC 套件，排首位；ghproxy.net 仅作后备。
-    private val MIRROR_PREFIXES = listOf("https://gh-proxy.com/", "https://ghproxy.net/")
+    // gh-proxy.org 支持代理 api.github.com 与 release 资产下载，排首位；v4.gh-proxy.org 仅作后备。
+    private val MIRROR_PREFIXES = listOf("https://gh-proxy.org/", "https://v4.gh-proxy.org/")
 
     internal fun fetchText(
         url: String,
@@ -89,7 +89,7 @@ internal object UpdateClient {
     }
 
     internal fun download(url: String, destination: File, onProgress: (Long, Long?) -> Unit) {
-        // 镜像优先：ghproxy.net → gh-proxy.com → 原始链接，任一候选成功即返回；
+        // 镜像优先：gh-proxy.org → v4.gh-proxy.org → 原始链接，任一候选成功即返回；
         // 单个候选失败时（downloadSingle 内部已删除残留文件）继续尝试下一个，全部失败才抛出最后一个异常
         var lastFailure: Throwable? = null
         for (candidate in MIRROR_PREFIXES.map { it + url } + url) {
