@@ -220,6 +220,11 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
     private val adbSwitches = mutableMapOf<Int, Pair<Switch, () -> Boolean>>()
     private var hotspotStartupResult: CarHotspotTethering.Result? = null
     @Volatile private var startupHotspotCancelled = false
+    // 主页热点警告的后台探测状态：主线程不 spawn su 子进程，探测由子线程触发并回主页重渲染
+    @Volatile private var hotspotUiGeneration = 0
+    private var homeShowsHotspotWarning = false
+    private var lastHotspotProbeAt = 0L
+    private var lastRenderedHotspotState: Boolean? = null
 
     private val tick = object : Runnable {
         override fun run() { refreshStatus(); handler.postDelayed(this, 1000) }
@@ -438,6 +443,11 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
         // Back from the car settings: refresh the car hotspot reminder on the home page.
         if (!initialLaunch && !adbSwitchChangePending &&
             (page == "home" || page == "settings" || page == "connection" || page == "setup")) render()
+        // 回到主页立即探测一次真实热点状态：手动 adb 开热点后主页警告应及时消失
+        if (page == "home") {
+            lastHotspotProbeAt = 0
+            maybeProbeHotspotForHome()
+        }
         startAppearanceUpdates()
         if (initialLaunch) {
             initialLaunch = false
@@ -819,12 +829,15 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
         }
         homeConnectionHint = if (compact) null else label(connectionHint, 15, MUTED).apply { setPadding(0, dp(14), 0, 0) }
         homeConnectionHint?.let(card::addView)
+        // 主页是否显示热点警告：true 时 tick 周期性后台探测，状态变化后重渲染主页
+        homeShowsHotspotWarning = false
         val startupProblem = hotspotStartupResult?.takeIf {
             it != CarHotspotTethering.Result.READY && it != CarHotspotTethering.Result.CANCELLED &&
                 CarHotspotSettings.shouldEnable(this, true, AirPlayPersistence.loadWirelessHotspotMode(this)) &&
                 com.shilapi.xcertplay.network.CarHotspotStatus.isEnabled(this) != true
         }
         if (startupProblem != null) {
+            homeShowsHotspotWarning = true
             // Off BYD units the access is allowed on Android's "Modify system settings" screen; ADB plays no part.
             val allowOnSystemScreen = startupProblem == CarHotspotTethering.Result.PERMISSION_REQUIRED &&
                 !CarHotspotSetup.isBydHeadUnit(this) && CarHotspotTethering.appStartSupported()
@@ -835,6 +848,7 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
                 else homeButton(getString(R.string.open_car_hotspot_settings), false) { openCarWifiSettings() },
                 matchButton(CONTROL_GAP_DP, 56))
         } else if (carHotspotOff()) {
+            homeShowsHotspotWarning = true
             // No name is saved before Connection setup, and the sentence that quotes it would show “”.
             val name = AirPlayPersistence.loadManualHotspotSsid(this)
             val off = if (name.isBlank()) getString(R.string.hotspot_details_off) else getString(R.string.msg_car_hotspot_off, name)
@@ -4308,7 +4322,29 @@ class DiPlayActivity : Activity(), AppAppearanceOwner {
         }
     }
 
+    // 主页热点警告可见时，周期性后台探测真实热点状态；状态变化才重渲染主页。
+    // 主线程不 spawn su 子进程，探测由子线程触发，结果经 runOnUiThread 回来；
+    // 探测失败（null）与上次相同则不重渲染，避免 su 不可用时反复重建主页。
+    private fun maybeProbeHotspotForHome() {
+        if (page != "home" || !homeShowsHotspotWarning) return
+        val now = System.currentTimeMillis()
+        if (now - lastHotspotProbeAt < 5_000) return
+        lastHotspotProbeAt = now
+        val app = applicationContext
+        val generation = ++hotspotUiGeneration
+        Thread({
+            val state = runCatching { com.shilapi.xcertplay.network.CarHotspotStatus.isEnabled(app) }.getOrNull()
+            runOnUiThread {
+                if (generation != hotspotUiGeneration || isFinishing || isDestroyed) return@runOnUiThread
+                if (page != "home" || state == lastRenderedHotspotState) return@runOnUiThread
+                lastRenderedHotspotState = state
+                render()
+            }
+        }, "diplay-hotspot-ui").start()
+    }
+
     private fun refreshStatus() {
+        maybeProbeHotspotForHome()
         val running = CarPlayBackgroundSession.hasSession()
         // A USB session shares this card's status and Disconnect, but not its wireless title or Wi-Fi hint (#742).
         val wired = HomeCardTransport.wired(running, AirPlayPersistence.loadWirelessEnabled(this))

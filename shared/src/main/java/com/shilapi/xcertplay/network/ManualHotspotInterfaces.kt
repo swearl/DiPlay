@@ -125,7 +125,13 @@ internal class ManualHotspotInterfaces(
             // unobservable set stays unobservable, so the fallback evidence keeps working.
             apEnabled == true && observed?.isEmpty() == true -> {
                 val discovered = hotspotCarrierCandidates(interfaces, upstreams.orEmpty(), defaultInterface)
-                if (discovered.isEmpty()) observed else discovered
+                // 精简移植：ADB 手动开启的 5G 热点固件不上报 tether，AP 跑在 wlan0（wireless）上。
+                // 仅当 hostapd su 探测给出正信号时，才把 firmware wifiRegexes 命名的无线接口纳入。
+                val wireless = if (CarHotspotStatus.hostapdConfigExists() == true)
+                    wirelessApCandidates(interfaces, tetherableWifiRegexes(), upstreams.orEmpty(), defaultInterface)
+                else emptySet()
+                val combined = discovered + wireless
+                if (combined.isEmpty()) observed else combined
             }
             else -> observed
         }
@@ -160,16 +166,43 @@ internal class ManualHotspotInterfaces(
         return eligible.toSet()
     }
 
+    /** Firmware 的可 tether Wi-Fi 接口命名正则（如 [wlan0, softap.*]），读不到时为空。 */
+    @SuppressLint("PrivateApi")
+    private fun tetherableWifiRegexes(): List<String> = runCatching {
+        val regexes = ConnectivityManager::class.java.getMethod("getTetherableWifiRegexs")
+            .invoke(checkNotNull(connectivity)) as Array<*>
+        regexes.filterIsInstance<String>()
+    }.getOrDefault(emptyList())
+
+    /**
+     * 精简移植：hostapd su 探测确认热点开启、但平台不上报 tether 时，firmware wifiRegexes
+     * 命名且持有可发布地址的 UP 无线接口就是 AP（飞思卡尔 5G 热点跑在 wlan0 上）。
+     * 需要 wifiRegexes 命名证据，避免把任意在跑的无线网卡误判成 AP。
+     */
+    private fun wirelessApCandidates(
+        interfaces: List<HotspotInterfaceSnapshot>,
+        wifiRegexes: List<String>,
+        upstreams: Set<String>,
+        defaultInterface: String?,
+    ): Set<String> {
+        if (wifiRegexes.isEmpty()) return emptySet()
+        val patterns = wifiRegexes.map(::Regex)
+        return interfaces.filter { iface ->
+            iface.up && iface.index > 0 && iface.wireless &&
+                patterns.any { it.matches(iface.name) } &&
+                iface.name != defaultInterface && iface.name !in upstreams &&
+                iface.addresses.any(::publishesHotspotAddress)
+        }.map { it.name }.toSet()
+    }
+
     // 旧平台只使用允许读取的结果；接口归属读不到时保持 unknown，不放宽普通网卡资格。
     @SuppressLint("PrivateApi")
     private fun legacyApInterfaces(): Set<String>? = runCatching {
         val manager = checkNotNull(connectivity)
         val tethered = ConnectivityManager::class.java.getMethod("getTetheredIfaces")
             .invoke(manager) as Array<*>
-        val regexes = ConnectivityManager::class.java.getMethod("getTetherableWifiRegexs")
-            .invoke(manager) as Array<*>
         val names = tethered.filterIsInstance<String>()
-        val patterns = regexes.filterIsInstance<String>()
+        val patterns = tetherableWifiRegexes()
         val ap = legacyHotspotInterfaces(names, patterns)
         val diagnostic = "legacy hotspot ownership=${if (ap == null) "unobservable" else "observed"} " +
             "tethered=$names wifiRegexes=$patterns matched=$ap"
